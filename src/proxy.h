@@ -1,6 +1,6 @@
 /*
  * proxy.h — shared constants, state and cross-module declarations for the
- * multiplexed HTTP proxy (see instructions.txt).
+ * multiplexed HTTP proxy.
  */
 
 #ifndef PROXY_H

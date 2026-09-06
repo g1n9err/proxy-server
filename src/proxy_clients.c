@@ -18,7 +18,7 @@ static const char *blocked_keywords[] = {
     "restricted",
 };
 
-void clients_init(void)
+void clients_init()
 {
     for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
         struct client *client = &g_proxy.clients[client_index];

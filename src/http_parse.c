@@ -92,9 +92,9 @@ long http_parse_cl_value(const char *value)
     for (const char *cursor = value; *cursor; cursor++) {
         if (!isdigit((unsigned char)*cursor))
             return -1;
-        parsed = parsed * 10 + (*cursor - '0');
-        if (parsed > 100000000L)
-            return -1;
+        if (parsed <= 100000000L)
+            parsed = parsed * 10 + (*cursor - '0');
+        /* values past the clamp stay above MAX_BODY_SIZE -> 413 */
     }
     return parsed;
 }

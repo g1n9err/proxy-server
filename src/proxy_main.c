@@ -30,14 +30,33 @@ static void handle_stop_signal(int signal_number)
     stop_requested = 1;
 }
 
+static void reap_children(void)
+{
+    pid_t reaped;
+    while ((reaped = waitpid(-1, NULL, WNOHANG)) > 0) {
+        if (reaped == g_proxy.origin_pid)
+            g_proxy.origin_pid = -1;
+    }
+}
+
 void logf_(const char *fmt, ...)
 {
+    static const char prefix[] = "[proxy] ";
+    char buffer[1024];
     va_list ap;
-    fputs("[proxy] ", stderr);
+    size_t used = sizeof(prefix) - 1;
+
+    memcpy(buffer, prefix, used);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    int length = vsnprintf(buffer + used, sizeof(buffer) - used - 1, fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
+    if (length < 0)
+        return;
+    if ((size_t)length > sizeof(buffer) - used - 1)
+        length = (int)(sizeof(buffer) - used - 1);
+    used += (size_t)length;
+    buffer[used++] = '\n';
+    (void)write(STDERR_FILENO, buffer, used);
 }
 
 static int make_listener(int port)
@@ -118,7 +137,6 @@ static void graceful_shutdown(void)
 
 int main()
 {
-    setvbuf(stderr, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_stop_signal);
     signal(SIGTERM, handle_stop_signal);
@@ -144,6 +162,8 @@ int main()
     struct pollfd poll_fds[1 + MAX_CLIENTS + ORIGIN_CHANNELS];
 
     while (!stop_requested) {
+        reap_children();
+
         poll_fds[0].fd = g_proxy.listen_fd;
         poll_fds[0].events = POLLIN;
         poll_fds[0].revents = 0;

@@ -30,7 +30,7 @@ int http_parse_request_line(const char *buffer, size_t length,
 int http_get_header(const char *buffer, size_t split, const char *name,
                     char *out, size_t out_cap);
 
-/* Strict decimal parse; returns -1 on any non-digit or overflow. */
+/* Strict decimal parse; -1 on non-digits, oversized values clamped. */
 long http_parse_cl_value(const char *value);
 
 int http_conn_value_is_close(const char *value);
