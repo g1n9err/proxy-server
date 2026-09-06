@@ -24,9 +24,9 @@ struct proxy_ctx g_proxy;
 
 static volatile sig_atomic_t stop_requested = 0;
 
-static void handle_stop_signal(int sig)
+static void handle_stop_signal(int signal_number)
 {
-    (void)sig;
+    (void)signal_number;
     stop_requested = 1;
 }
 
@@ -47,16 +47,17 @@ static int make_listener(int port)
         perror("socket");
         return -1;
     }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int option_value = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &option_value,
+               sizeof(option_value));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((unsigned short)port);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((unsigned short)port);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
         perror("bind");
         close(fd);
         return -1;
@@ -69,9 +70,9 @@ static int make_listener(int port)
     return fd;
 }
 
-static short client_poll_events(const struct client *c)
+static short client_poll_events(const struct client *client)
 {
-    switch (c->state) {
+    switch (client->state) {
     case CLIENT_READING_REQUEST:
     case CLIENT_WAITING_FOR_ORIGIN:
     case CLIENT_DRAINING_CLOSE:
@@ -82,9 +83,9 @@ static short client_poll_events(const struct client *c)
     return 0;
 }
 
-static short channel_poll_events(const struct channel *h)
+static short channel_poll_events(const struct channel *channel)
 {
-    switch (h->state) {
+    switch (channel->state) {
     case CH_ASSIGNED:
         return POLLOUT;
     case CH_WAITING:
@@ -101,9 +102,9 @@ static void graceful_shutdown(void)
     close(g_proxy.listen_fd);
     g_proxy.listen_fd = -1;
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g_proxy.clients[i].active)
-            client_close(i);
+    for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
+        if (g_proxy.clients[client_index].active)
+            client_close(client_index);
     }
     channels_shutdown();
 
@@ -140,48 +141,52 @@ int main()
     logf_("listening on port %d (max %d clients)", DEFAULT_PORT, MAX_CLIENTS);
     logf_("origin server pid %d (%s)", (int)g_proxy.origin_pid, DEFAULT_ORIGIN);
 
-    struct pollfd pfds[1 + MAX_CLIENTS + ORIGIN_CHANNELS];
+    struct pollfd poll_fds[1 + MAX_CLIENTS + ORIGIN_CHANNELS];
 
     while (!stop_requested) {
-        pfds[0].fd = g_proxy.listen_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
+        poll_fds[0].fd = g_proxy.listen_fd;
+        poll_fds[0].events = POLLIN;
+        poll_fds[0].revents = 0;
 
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            struct client *c = &g_proxy.clients[i];
-            pfds[1 + i].fd = c->active ? c->fd : -1;
-            pfds[1 + i].events = c->active ? client_poll_events(c) : 0;
-            pfds[1 + i].revents = 0;
+        for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
+            struct client *client = &g_proxy.clients[client_index];
+            poll_fds[1 + client_index].fd = client->active ? client->fd : -1;
+            poll_fds[1 + client_index].events =
+                client->active ? client_poll_events(client) : 0;
+            poll_fds[1 + client_index].revents = 0;
         }
-        for (int i = 0; i < ORIGIN_CHANNELS; i++) {
-            struct channel *h = &g_proxy.channels[i];
-            short ev = channel_poll_events(h);
-            pfds[1 + MAX_CLIENTS + i].fd = (ev && h->fd >= 0) ? h->fd : -1;
-            pfds[1 + MAX_CLIENTS + i].events = ev;
-            pfds[1 + MAX_CLIENTS + i].revents = 0;
+        for (int channel_index = 0; channel_index < ORIGIN_CHANNELS;
+             channel_index++) {
+            struct channel *channel = &g_proxy.channels[channel_index];
+            short events = channel_poll_events(channel);
+            poll_fds[1 + MAX_CLIENTS + channel_index].fd =
+                (events && channel->fd >= 0) ? channel->fd : -1;
+            poll_fds[1 + MAX_CLIENTS + channel_index].events = events;
+            poll_fds[1 + MAX_CLIENTS + channel_index].revents = 0;
         }
 
-        int n = poll(pfds, (nfds_t)(1 + MAX_CLIENTS + ORIGIN_CHANNELS),
-                     POLL_TIMEOUT_MS);
-        if (n < 0) {
+        int ready = poll(poll_fds, (nfds_t)(1 + MAX_CLIENTS + ORIGIN_CHANNELS),
+                         POLL_TIMEOUT_MS);
+        if (ready < 0) {
             if (errno == EINTR)
                 continue;
             perror("poll");
             break;
         }
 
-        if (pfds[0].revents & POLLIN)
+        if (poll_fds[0].revents & POLLIN)
             client_accept();
 
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            short rev = pfds[1 + i].revents;
-            if (pfds[1 + i].fd >= 0 && rev)
-                client_on_revents(i, rev);
+        for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
+            short revents = poll_fds[1 + client_index].revents;
+            if (poll_fds[1 + client_index].fd >= 0 && revents)
+                client_on_revents(client_index, revents);
         }
-        for (int i = 0; i < ORIGIN_CHANNELS; i++) {
-            short rev = pfds[1 + MAX_CLIENTS + i].revents;
-            if (pfds[1 + MAX_CLIENTS + i].fd >= 0 && rev)
-                channel_on_revents(i, rev);
+        for (int channel_index = 0; channel_index < ORIGIN_CHANNELS;
+             channel_index++) {
+            short revents = poll_fds[1 + MAX_CLIENTS + channel_index].revents;
+            if (poll_fds[1 + MAX_CLIENTS + channel_index].fd >= 0 && revents)
+                channel_on_revents(channel_index, revents);
         }
     }
 

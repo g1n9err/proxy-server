@@ -7,6 +7,7 @@
 #define PROXY_H
 
 #include <stddef.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
 #define MAX_CLIENTS       10
@@ -23,6 +24,12 @@
 #define ORIGIN_CHANNELS   MAX_CLIENTS
 #define ORIGIN_FD_BASE    100
 #define CACHE_DIR         "cache"
+
+#ifdef MSG_DONTWAIT
+#define SEND_FLAGS MSG_DONTWAIT
+#else
+#define SEND_FLAGS 0
+#endif
 
 enum client_state {
     CLIENT_READING_REQUEST,
@@ -92,23 +99,28 @@ struct proxy_ctx {
 extern struct proxy_ctx g_proxy;
 
 /* proxy_main.c */
+#ifdef __GNUC__
+__attribute__((format(printf, 1, 2)))
+#endif
 void logf_(const char *fmt, ...);
 
 /* proxy_clients.c */
 void clients_init(void);
 void client_accept(void);
-void client_on_revents(int idx, short revents);
-void client_close(int idx);
-int  client_deliver_response(int idx, const char *raw, size_t raw_len);
-void client_origin_failed(int idx);
+void client_on_revents(int client_index, short revents);
+void client_close(int client_index);
+int  client_deliver_response(int client_index, const char *raw,
+                             size_t raw_length);
+void client_origin_failed(int client_index);
 
 /* proxy_origin.c */
 int  origin_spawn(const char *origin_bin);
 int  channel_acquire(void);
-void channel_assign(int ch, int client_idx, const char *data, size_t len,
-                    const char *method, const char *request_line);
-void channel_on_revents(int ch, short revents);
-void channel_release_client(int ch);
+int  channel_assign(int channel_index, int client_index, const char *data,
+                    size_t length, const char *method,
+                    const char *request_line);
+void channel_on_revents(int channel_index, short revents);
+void channel_release_client(int channel_index);
 void channels_shutdown(void);
 
 #endif /* PROXY_H */

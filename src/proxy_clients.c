@@ -20,130 +20,135 @@ static const char *blocked_keywords[] = {
 
 void clients_init(void)
 {
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        struct client *c = &g_proxy.clients[i];
-        memset(c, 0, sizeof(*c));
-        c->fd = -1;
-        c->channel = -1;
-        c->state = CLIENT_READING_REQUEST;
+    for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
+        struct client *client = &g_proxy.clients[client_index];
+        memset(client, 0, sizeof(*client));
+        client->fd = -1;
+        client->channel = -1;
+        client->state = CLIENT_READING_REQUEST;
     }
 }
 
-static void consume_request(struct client *c, size_t total)
+static void consume_request(struct client *client, size_t total)
 {
-    size_t remain = c->in_len - total;
+    size_t remain = client->in_len - total;
     if (remain)
-        memmove(c->in, c->in + total, remain);
-    c->in_len = remain;
+        memmove(client->in, client->in + total, remain);
+    client->in_len = remain;
 }
 
-static int post_body_blocked(const char *body, size_t len)
+static int post_body_blocked(const char *body, size_t length)
 {
-    for (size_t i = 0; i < sizeof(blocked_keywords) / sizeof(blocked_keywords[0]); i++) {
-        if (str_casestr(body, len, blocked_keywords[i]))
+    for (size_t keyword_index = 0;
+         keyword_index < sizeof(blocked_keywords) / sizeof(blocked_keywords[0]);
+         keyword_index++) {
+        if (str_casestr(body, length, blocked_keywords[keyword_index]))
             return 1;
     }
     return 0;
 }
 
-/* Queue an error response. close_conn decides the Connection header and
- * whether the socket is closed after the response is flushed. */
-static void client_send_error(int idx, int code, const char *reason,
-                              const char *body, int close_conn)
+/* Queue an error response. close_connection decides the Connection header
+ * and whether the socket is closed after the response is flushed. */
+static void client_send_error(int client_index, int code, const char *reason,
+                              const char *body, int close_connection)
 {
-    struct client *c = &g_proxy.clients[idx];
-    size_t blen = body ? strlen(body) : 0;
-    char *buf = malloc(blen + 128);
-    if (!buf) {
-        client_close(idx);
+    struct client *client = &g_proxy.clients[client_index];
+    size_t body_length = body ? strlen(body) : 0;
+    char *buffer = malloc(body_length + 128);
+    if (!buffer) {
+        client_close(client_index);
         return;
     }
-    int n = snprintf(buf, blen + 128,
-                     "HTTP/1.1 %d %s\n"
-                     "Content-Length: %zu\n"
-                     "Connection: %s\n"
-                     "\n"
-                     "%s",
-                     code, reason, blen, close_conn ? "close" : "keep-alive",
-                     body ? body : "");
-    free(c->out);
-    c->out = buf;
-    c->out_len = (size_t)n;
-    c->out_off = 0;
-    c->close_after_send = close_conn;
-    c->state = CLIENT_SENDING_RESPONSE;
-    logf_("client %d: %d %s", idx, code, reason);
+    int formatted = snprintf(buffer, body_length + 128,
+                             "HTTP/1.1 %d %s\n"
+                             "Content-Length: %zu\n"
+                             "Connection: %s\n"
+                             "\n"
+                             "%s",
+                             code, reason, body_length,
+                             close_connection ? "close" : "keep-alive",
+                             body ? body : "");
+    free(client->out);
+    client->out = buffer;
+    client->out_len = (size_t)formatted;
+    client->out_off = 0;
+    client->close_after_send = close_connection;
+    client->state = CLIENT_SENDING_RESPONSE;
+    logf_("client %d: %d %s", client_index, code, reason);
 }
 
 /* Reject a request. exact=1: drain_left more request bytes are still
  * expected from the client; exact=0: framing unknown, drain until EOF. */
-static void client_reject(int idx, int code, const char *reason,
+static void client_reject(int client_index, int code, const char *reason,
                           size_t drain_left, int exact)
 {
-    client_send_error(idx, code, reason, NULL, 1);
-    struct client *c = &g_proxy.clients[idx];
+    client_send_error(client_index, code, reason, NULL, 1);
+    struct client *client = &g_proxy.clients[client_index];
     if (exact) {
-        c->drain_left = drain_left;
-        c->drain_until_eof = 0;
+        client->drain_left = drain_left;
+        client->drain_until_eof = 0;
     } else {
-        c->drain_left = 0;
-        c->drain_until_eof = 1;
+        client->drain_left = 0;
+        client->drain_until_eof = 1;
     }
-    c->drained = 0;
+    client->drained = 0;
 }
 
-int client_deliver_response(int idx, const char *raw, size_t raw_len)
+int client_deliver_response(int client_index, const char *raw,
+                            size_t raw_length)
 {
-    struct client *c = &g_proxy.clients[idx];
-    char *out = NULL;
-    size_t out_len = 0;
+    struct client *client = &g_proxy.clients[client_index];
+    char *response = NULL;
+    size_t response_length = 0;
 
-    if (http_compose_for_client(raw, raw_len, c->connection_close, &out, &out_len) < 0) {
-        client_send_error(idx, 500, "Internal Server Error", NULL, 1);
+    if (http_compose_for_client(raw, raw_length, client->connection_close,
+                                &response, &response_length) < 0) {
+        client_send_error(client_index, 500, "Internal Server Error", NULL, 1);
         return -1;
     }
-    free(c->out);
-    c->out = out;
-    c->out_len = out_len;
-    c->out_off = 0;
-    c->close_after_send = c->connection_close;
-    c->state = CLIENT_SENDING_RESPONSE;
+    free(client->out);
+    client->out = response;
+    client->out_len = response_length;
+    client->out_off = 0;
+    client->close_after_send = client->connection_close;
+    client->state = CLIENT_SENDING_RESPONSE;
     return 0;
 }
 
-void client_origin_failed(int idx)
+void client_origin_failed(int client_index)
 {
-    struct client *c = &g_proxy.clients[idx];
-    if (!c->active || c->state != CLIENT_WAITING_FOR_ORIGIN)
+    struct client *client = &g_proxy.clients[client_index];
+    if (!client->active || client->state != CLIENT_WAITING_FOR_ORIGIN)
         return;
-    client_send_error(idx, 502, "Bad Gateway",
+    client_send_error(client_index, 502, "Bad Gateway",
                       "Origin server is temporarily unavailable.",
-                      c->connection_close);
+                      client->connection_close);
 }
 
-void client_close(int idx)
+void client_close(int client_index)
 {
-    struct client *c = &g_proxy.clients[idx];
-    if (!c->active)
+    struct client *client = &g_proxy.clients[client_index];
+    if (!client->active)
         return;
-    if (c->channel >= 0) {
-        channel_release_client(c->channel);
-        c->channel = -1;
+    if (client->channel >= 0) {
+        channel_release_client(client->channel);
+        client->channel = -1;
     }
-    close(c->fd);
-    free(c->out);
-    memset(c, 0, sizeof(*c));
-    c->active = 0;
-    c->fd = -1;
-    c->channel = -1;
-    c->state = CLIENT_READING_REQUEST;
-    logf_("client slot %d released", idx);
+    close(client->fd);
+    free(client->out);
+    memset(client, 0, sizeof(*client));
+    client->active = 0;
+    client->fd = -1;
+    client->channel = -1;
+    client->state = CLIENT_READING_REQUEST;
+    logf_("client slot %d released", client_index);
 }
 
 void client_accept(void)
 {
-    int cfd = accept(g_proxy.listen_fd, NULL, NULL);
-    if (cfd < 0) {
+    int client_fd = accept(g_proxy.listen_fd, NULL, NULL);
+    if (client_fd < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             return;
         perror("accept");
@@ -151,281 +156,303 @@ void client_accept(void)
     }
 
     int slot = -1;
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (!g_proxy.clients[i].active) {
-            slot = i;
+    for (int client_index = 0; client_index < MAX_CLIENTS; client_index++) {
+        if (!g_proxy.clients[client_index].active) {
+            slot = client_index;
             break;
         }
     }
 
     if (slot < 0) {
         const char *body = "Proxy is temporarily unable to accept new clients.\n";
-        char resp[192];
-        int n = snprintf(resp, sizeof(resp),
-                         "HTTP/1.1 503 Service Unavailable\n"
-                         "Content-Length: %zu\n"
-                         "Connection: close\n"
-                         "\n"
-                         "%s",
-                         strlen(body), body);
-        size_t off = 0;
-        while (off < (size_t)n) {
-            ssize_t s = send(cfd, resp + off, (size_t)n - off, 0);
-            if (s < 0) {
+        char response[192];
+        int formatted = snprintf(response, sizeof(response),
+                                 "HTTP/1.1 503 Service Unavailable\n"
+                                 "Content-Length: %zu\n"
+                                 "Connection: close\n"
+                                 "\n"
+                                 "%s",
+                                 strlen(body), body);
+        size_t offset = 0;
+        while (offset < (size_t)formatted) {
+            ssize_t sent = send(client_fd, response + offset,
+                                (size_t)formatted - offset, SEND_FLAGS);
+            if (sent < 0) {
                 if (errno == EINTR)
                     continue;
                 break;
             }
-            off += (size_t)s;
+            offset += (size_t)sent;
         }
-        close(cfd);
+        close(client_fd);
         logf_("over capacity: new client rejected with 503");
         return;
     }
 
-    struct client *c = &g_proxy.clients[slot];
-    memset(c, 0, sizeof(*c));
-    c->active = 1;
-    c->fd = cfd;
-    c->channel = -1;
-    c->state = CLIENT_READING_REQUEST;
-    logf_("client accepted: slot %d fd %d", slot, cfd);
+    struct client *client = &g_proxy.clients[slot];
+    memset(client, 0, sizeof(*client));
+    client->active = 1;
+    client->fd = client_fd;
+    client->channel = -1;
+    client->state = CLIENT_READING_REQUEST;
+    logf_("client accepted: slot %d fd %d", slot, client_fd);
 }
 
-static void client_try_parse(int idx)
+static void client_try_parse(int client_index)
 {
-    struct client *c = &g_proxy.clients[idx];
+    struct client *client = &g_proxy.clients[client_index];
 
-    while (c->active && c->state == CLIENT_READING_REQUEST && c->in_len > 0) {
-        long he = http_find_header_end(c->in, c->in_len);
+    while (client->active && client->state == CLIENT_READING_REQUEST &&
+           client->in_len > 0) {
+        long header_end = http_find_header_end(client->in, client->in_len);
 
-        if (he < 0) {
-            if (c->in_len > MAX_HEADER_SIZE) {
-                client_reject(idx, 413, "Content Too Large", 0, 0);
+        if (header_end < 0) {
+            if (client->in_len > MAX_HEADER_SIZE) {
+                client_reject(client_index, 413, "Content Too Large", 0, 0);
                 return;
             }
-            if (c->in_len >= CLIENT_BUF_SIZE - 1) {
-                client_reject(idx, 400, "Bad Request", 0, 0);
+            if (client->in_len >= CLIENT_BUF_SIZE - 1) {
+                client_reject(client_index, 400, "Bad Request", 0, 0);
                 return;
             }
             return; /* header section incomplete */
         }
 
-        size_t split = (size_t)he + 2;
+        size_t split = (size_t)header_end + 2;
         if (split > MAX_HEADER_SIZE) {
-            client_reject(idx, 413, "Content Too Large", 0, 0);
+            client_reject(client_index, 413, "Content Too Large", 0, 0);
             return;
         }
 
-        if (http_parse_request_line(c->in, c->in_len, c->method, c->request_line) < 0) {
-            client_reject(idx, 400, "Bad Request", 0, 0);
+        if (http_parse_request_line(client->in, client->in_len,
+                                    client->method,
+                                    client->request_line) < 0) {
+            client_reject(client_index, 400, "Bad Request", 0, 0);
             return;
         }
 
-        char v[64];
-        long cl = 0;
-        int have_cl = http_get_header(c->in, split, "Content-Length", v, sizeof(v));
-        if (have_cl) {
-            cl = http_parse_cl_value(v);
-            if (cl < 0) {
-                client_reject(idx, 400, "Bad Request", 0, 0);
+        char value[64];
+        long content_length = 0;
+        int have_content_length =
+            http_get_header(client->in, split, "Content-Length",
+                            value, sizeof(value));
+        if (have_content_length) {
+            content_length = http_parse_cl_value(value);
+            if (content_length < 0) {
+                client_reject(client_index, 400, "Bad Request", 0, 0);
                 return;
             }
-        } else if (strcmp(c->method, "POST") == 0) {
+        } else if (strcmp(client->method, "POST") == 0) {
             /* a POST must carry a valid Content-Length header */
-            client_reject(idx, 400, "Bad Request", 0, 0);
+            client_reject(client_index, 400, "Bad Request", 0, 0);
             return;
         }
 
-        if (cl > MAX_BODY_SIZE) {
-            size_t buffered_body = c->in_len > split ? c->in_len - split : 0;
-            size_t seen = buffered_body < (size_t)cl ? buffered_body : (size_t)cl;
-            client_reject(idx, 413, "Content Too Large", (size_t)cl - seen, 1);
+        if (content_length > MAX_BODY_SIZE) {
+            size_t buffered_body =
+                client->in_len > split ? client->in_len - split : 0;
+            size_t seen = buffered_body < (size_t)content_length
+                              ? buffered_body
+                              : (size_t)content_length;
+            client_reject(client_index, 413, "Content Too Large",
+                          (size_t)content_length - seen, 1);
             return;
         }
 
-        size_t total = split + (size_t)cl;
-        if (c->in_len < total)
+        size_t total = split + (size_t)content_length;
+        if (client->in_len < total)
             return; /* body incomplete */
 
-        c->content_length = (int)cl;
-        c->connection_close = 0;
-        if (http_get_header(c->in, split, "Connection", v, sizeof(v)))
-            c->connection_close = http_conn_value_is_close(v);
+        client->content_length = (int)content_length;
+        client->connection_close = 0;
+        if (http_get_header(client->in, split, "Connection", value, sizeof(value)))
+            client->connection_close = http_conn_value_is_close(value);
 
-        logf_("request: %s", c->request_line);
+        logf_("request: %s", client->request_line);
 
-        if (strcmp(c->method, "POST") == 0 &&
-            post_body_blocked(c->in + split, (size_t)cl)) {
-            consume_request(c, total);
-            client_send_error(idx, 403, "Forbidden", NULL, 1);
+        if (strcmp(client->method, "POST") == 0 &&
+            post_body_blocked(client->in + split, (size_t)content_length)) {
+            consume_request(client, total);
+            client_send_error(client_index, 403, "Forbidden", NULL, 1);
             return;
         }
 
-        if (strcmp(c->method, "GET") == 0 || strcmp(c->method, "HEAD") == 0) {
-            int e = cache_lookup(c->request_line);
-            if (e >= 0) {
+        if (strcmp(client->method, "GET") == 0 ||
+            strcmp(client->method, "HEAD") == 0) {
+            int entry_index = cache_lookup(client->request_line);
+            if (entry_index >= 0) {
                 char *data = NULL;
-                size_t dlen = 0;
-                if (cache_load(e, &data, &dlen) == 0) {
-                    logf_("cache HIT: %s", c->request_line);
-                    consume_request(c, total);
-                    client_deliver_response(idx, data, dlen);
+                size_t data_length = 0;
+                if (cache_load(entry_index, &data, &data_length) == 0) {
+                    logf_("cache HIT: %s", client->request_line);
+                    consume_request(client, total);
+                    client_deliver_response(client_index, data, data_length);
                     free(data);
                     return;
                 }
-                logf_("cache HIT but file unreadable: %s", c->request_line);
+                logf_("cache HIT but file unreadable: %s", client->request_line);
             } else {
-                logf_("cache MISS: %s", c->request_line);
+                logf_("cache MISS: %s", client->request_line);
             }
         }
 
-        int ch = channel_acquire();
-        if (ch < 0) {
-            consume_request(c, total);
-            client_send_error(idx, 502, "Bad Gateway",
+        int channel_index = channel_acquire();
+        if (channel_index < 0) {
+            consume_request(client, total);
+            client_send_error(client_index, 502, "Bad Gateway",
                               "Origin server is temporarily unavailable.",
-                              c->connection_close);
+                              client->connection_close);
             return;
         }
 
-        channel_assign(ch, idx, c->in, total, c->method, c->request_line);
-        consume_request(c, total);
-        c->channel = ch;
-        c->state = CLIENT_WAITING_FOR_ORIGIN;
+        if (channel_assign(channel_index, client_index, client->in, total,
+                           client->method, client->request_line) < 0) {
+            consume_request(client, total);
+            client_send_error(client_index, 502, "Bad Gateway",
+                              "Origin server is temporarily unavailable.",
+                              client->connection_close);
+            return;
+        }
+        consume_request(client, total);
+        client->channel = channel_index;
+        client->state = CLIENT_WAITING_FOR_ORIGIN;
     }
 }
 
-static void client_on_readable(int idx)
+static void client_on_readable(int client_index)
 {
-    struct client *c = &g_proxy.clients[idx];
+    struct client *client = &g_proxy.clients[client_index];
 
-    if (c->state == CLIENT_DRAINING_CLOSE) {
+    if (client->state == CLIENT_DRAINING_CLOSE) {
         char scratch[4096];
         size_t want = sizeof(scratch);
-        if (!c->drain_until_eof && c->drain_left < want)
-            want = c->drain_left;
-        ssize_t n = recv(c->fd, scratch, want, 0);
-        if (n == 0) {
-            client_close(idx);
+        if (!client->drain_until_eof && client->drain_left < want)
+            want = client->drain_left;
+        ssize_t received = recv(client->fd, scratch, want, 0);
+        if (received == 0) {
+            client_close(client_index);
             return;
         }
-        if (n < 0) {
+        if (received < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
-            client_close(idx);
+            client_close(client_index);
             return;
         }
-        c->drained += (size_t)n;
-        if (!c->drain_until_eof) {
-            c->drain_left -= (size_t)n;
-            if (c->drain_left == 0) {
-                client_close(idx);
+        client->drained += (size_t)received;
+        if (!client->drain_until_eof) {
+            client->drain_left -= (size_t)received;
+            if (client->drain_left == 0) {
+                client_close(client_index);
                 return;
             }
         }
-        if (c->drained >= CLIENT_DRAIN_CAP)
-            client_close(idx);
+        if (client->drained >= CLIENT_DRAIN_CAP)
+            client_close(client_index);
         return;
     }
 
-    if (c->state == CLIENT_WAITING_FOR_ORIGIN) {
+    if (client->state == CLIENT_WAITING_FOR_ORIGIN) {
         /* unexpected early bytes: keep them for the next request round;
          * EOF means the client left while the origin was still working */
-        ssize_t n = recv(c->fd, c->in + c->in_len, CLIENT_BUF_SIZE - 1 - c->in_len, 0);
-        if (n <= 0) {
-            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        ssize_t received = recv(client->fd, client->in + client->in_len,
+                                CLIENT_BUF_SIZE - 1 - client->in_len, 0);
+        if (received <= 0) {
+            if (received < 0 &&
+                (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                 return;
-            if (n < 0)
+            if (received < 0)
                 logf_("client %d: recv error while waiting for origin: %s",
-                      idx, strerror(errno));
-            client_close(idx);
+                      client_index, strerror(errno));
+            client_close(client_index);
             return;
         }
-        c->in_len += (size_t)n;
-        if (c->in_len >= CLIENT_BUF_SIZE - 1)
-            client_close(idx);
+        client->in_len += (size_t)received;
+        if (client->in_len >= CLIENT_BUF_SIZE - 1)
+            client_close(client_index);
         return;
     }
 
-    if (c->state != CLIENT_READING_REQUEST)
+    if (client->state != CLIENT_READING_REQUEST)
         return;
 
-    ssize_t n = recv(c->fd, c->in + c->in_len, CLIENT_BUF_SIZE - 1 - c->in_len, 0);
-    if (n == 0) {
-        logf_("client %d disconnected", idx);
-        client_close(idx);
+    ssize_t received = recv(client->fd, client->in + client->in_len,
+                            CLIENT_BUF_SIZE - 1 - client->in_len, 0);
+    if (received == 0) {
+        logf_("client %d disconnected", client_index);
+        client_close(client_index);
         return;
     }
-    if (n < 0) {
+    if (received < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             return;
-        client_close(idx);
+        client_close(client_index);
         return;
     }
-    c->in_len += (size_t)n;
-    client_try_parse(idx);
+    client->in_len += (size_t)received;
+    client_try_parse(client_index);
 }
 
-static void client_on_writable(int idx)
+static void client_on_writable(int client_index)
 {
-    struct client *c = &g_proxy.clients[idx];
+    struct client *client = &g_proxy.clients[client_index];
 
-    if (c->state != CLIENT_SENDING_RESPONSE || !c->out)
+    if (client->state != CLIENT_SENDING_RESPONSE || !client->out)
         return;
 
-    while (c->out_off < c->out_len) {
-        ssize_t n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, 0);
-        if (n < 0) {
+    while (client->out_off < client->out_len) {
+        ssize_t sent = send(client->fd, client->out + client->out_off,
+                            client->out_len - client->out_off, SEND_FLAGS);
+        if (sent < 0) {
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
-            client_close(idx);
+            client_close(client_index);
             return;
         }
-        c->out_off += (size_t)n;
+        client->out_off += (size_t)sent;
     }
 
-    free(c->out);
-    c->out = NULL;
-    c->out_len = 0;
-    c->out_off = 0;
+    free(client->out);
+    client->out = NULL;
+    client->out_len = 0;
+    client->out_off = 0;
 
-    if (c->close_after_send) {
-        if (c->drain_until_eof || c->drain_left > 0) {
-            if (c->drain_until_eof)
-                shutdown(c->fd, SHUT_WR);
-            c->state = CLIENT_DRAINING_CLOSE;
+    if (client->close_after_send) {
+        if (client->drain_until_eof || client->drain_left > 0) {
+            if (client->drain_until_eof)
+                shutdown(client->fd, SHUT_WR);
+            client->state = CLIENT_DRAINING_CLOSE;
         } else {
-            client_close(idx);
+            client_close(client_index);
         }
         return;
     }
 
     /* persistent connection */
-    c->state = CLIENT_READING_REQUEST;
-    c->method[0] = '\0';
-    c->request_line[0] = '\0';
-    c->content_length = 0;
-    c->connection_close = 0;
-    if (c->in_len > 0)
-        client_try_parse(idx);
+    client->state = CLIENT_READING_REQUEST;
+    client->method[0] = '\0';
+    client->request_line[0] = '\0';
+    client->content_length = 0;
+    client->connection_close = 0;
+    if (client->in_len > 0)
+        client_try_parse(client_index);
 }
 
-void client_on_revents(int idx, short revents)
+void client_on_revents(int client_index, short revents)
 {
-    struct client *c = &g_proxy.clients[idx];
-    if (!c->active)
+    struct client *client = &g_proxy.clients[client_index];
+    if (!client->active)
         return;
     if (revents & POLLNVAL) {
-        client_close(idx);
+        client_close(client_index);
         return;
     }
     if (revents & (POLLIN | POLLHUP | POLLERR))
-        client_on_readable(idx);
-    if (!c->active)
+        client_on_readable(client_index);
+    if (!client->active)
         return;
     if (revents & POLLOUT)
-        client_on_writable(idx);
+        client_on_writable(client_index);
 }

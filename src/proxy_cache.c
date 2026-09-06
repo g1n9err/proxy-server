@@ -23,11 +23,11 @@ static int entry_count;
 static unsigned long insert_counter;
 static unsigned long file_counter;
 
-static void entry_clear(struct cache_entry *e)
+static void entry_clear(struct cache_entry *entry)
 {
-    unlink(e->filename);
-    memset(e, 0, sizeof(*e));
-    e->used = 0;
+    unlink(entry->filename);
+    memset(entry, 0, sizeof(*entry));
+    entry->used = 0;
 }
 
 void cache_init(void)
@@ -35,17 +35,17 @@ void cache_init(void)
     if (mkdir(CACHE_DIR, 0755) < 0 && errno != EEXIST)
         perror("mkdir " CACHE_DIR);
 
-    DIR *d = opendir(CACHE_DIR);
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strncmp(de->d_name, "cache_", 6) == 0) {
+    DIR *directory = opendir(CACHE_DIR);
+    if (directory) {
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL) {
+            if (strncmp(entry->d_name, "cache_", 6) == 0) {
                 char path[512];
-                snprintf(path, sizeof(path), CACHE_DIR "/%s", de->d_name);
+                snprintf(path, sizeof(path), CACHE_DIR "/%s", entry->d_name);
                 unlink(path);
             }
         }
-        closedir(d);
+        closedir(directory);
     }
     memset(entries, 0, sizeof(entries));
     entry_count = 0;
@@ -55,14 +55,15 @@ void cache_init(void)
 
 int cache_lookup(const char *request_line)
 {
-    for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
-        if (entries[i].used && strcmp(entries[i].request_line, request_line) == 0)
-            return i;
+    for (int entry_index = 0; entry_index < MAX_CACHE_ENTRIES; entry_index++) {
+        if (entries[entry_index].used &&
+            strcmp(entries[entry_index].request_line, request_line) == 0)
+            return entry_index;
     }
     return -1;
 }
 
-int cache_load(int entry, char **out, size_t *out_len)
+int cache_load(int entry, char **out, size_t *out_length)
 {
     if (entry < 0 || entry >= MAX_CACHE_ENTRIES || !entries[entry].used)
         return -1;
@@ -71,42 +72,52 @@ int cache_load(int entry, char **out, size_t *out_len)
     if (fd < 0)
         return -1;
 
-    char *buf = malloc(MAX_RESPONSE_SIZE + 1);
-    if (!buf) {
+    char *buffer = malloc(MAX_RESPONSE_SIZE + 1);
+    if (!buffer) {
         close(fd);
         return -1;
     }
 
-    size_t got = 0;
-    while (got < MAX_RESPONSE_SIZE) {
-        ssize_t n = read(fd, buf + got, MAX_RESPONSE_SIZE - got);
-        if (n < 0) {
+    size_t bytes_read = 0;
+    while (bytes_read < MAX_RESPONSE_SIZE) {
+        ssize_t read_bytes = read(fd, buffer + bytes_read,
+                                  MAX_RESPONSE_SIZE - bytes_read);
+        if (read_bytes < 0) {
             if (errno == EINTR)
                 continue;
-            free(buf);
+            free(buffer);
             close(fd);
             return -1;
         }
-        if (n == 0)
+        if (read_bytes == 0)
             break;
-        got += (size_t)n;
+        bytes_read += (size_t)read_bytes;
     }
     close(fd);
 
-    *out = buf;
-    *out_len = got;
+    *out = buffer;
+    *out_length = bytes_read;
     return 0;
 }
 
-void cache_store(const char *request_line, const char *data, size_t len)
+void cache_store(const char *request_line, const char *data, size_t length)
 {
-    int slot = -1;
-    if (entry_count == MAX_CACHE_ENTRIES) {
+    int slot = cache_lookup(request_line);
+    if (slot >= 0) {
+        /* identical concurrent misses: replace, never duplicate */
+        entry_clear(&entries[slot]);
+        entry_count--;
+    }
+
+    if (slot < 0 && entry_count == MAX_CACHE_ENTRIES) {
         int oldest = -1;
-        for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
-            if (entries[i].used && (oldest < 0 ||
-                entries[i].insertion_order < entries[oldest].insertion_order))
-                oldest = i;
+        for (int entry_index = 0; entry_index < MAX_CACHE_ENTRIES;
+             entry_index++) {
+            if (entries[entry_index].used &&
+                (oldest < 0 ||
+                 entries[entry_index].insertion_order <
+                     entries[oldest].insertion_order))
+                oldest = entry_index;
         }
         if (oldest < 0)
             return;
@@ -116,50 +127,54 @@ void cache_store(const char *request_line, const char *data, size_t len)
         entry_count--;
     }
 
-    for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
-        if (!entries[i].used) {
-            slot = i;
-            break;
+    if (slot < 0) {
+        for (int entry_index = 0; entry_index < MAX_CACHE_ENTRIES;
+             entry_index++) {
+            if (!entries[entry_index].used) {
+                slot = entry_index;
+                break;
+            }
         }
     }
     if (slot < 0)
         return;
 
-    struct cache_entry *e = &entries[slot];
-    snprintf(e->filename, sizeof(e->filename), CACHE_DIR "/cache_%04lu.dat",
-             file_counter++);
+    struct cache_entry *entry = &entries[slot];
+    snprintf(entry->filename, sizeof(entry->filename),
+             CACHE_DIR "/cache_%04lu.dat", file_counter++);
 
-    int fd = open(e->filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(entry->filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         perror("cache_store open");
         return;
     }
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, data + off, len - off);
-        if (n < 0) {
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t written = write(fd, data + offset, length - offset);
+        if (written < 0) {
             if (errno == EINTR)
                 continue;
             perror("cache_store write");
             close(fd);
-            unlink(e->filename);
+            unlink(entry->filename);
             return;
         }
-        off += (size_t)n;
+        offset += (size_t)written;
     }
     close(fd);
 
-    snprintf(e->request_line, sizeof(e->request_line), "%s", request_line);
-    e->insertion_order = ++insert_counter;
-    e->used = 1;
+    snprintf(entry->request_line, sizeof(entry->request_line), "%s",
+             request_line);
+    entry->insertion_order = ++insert_counter;
+    entry->used = 1;
     entry_count++;
-    logf_("cache: stored \"%s\" -> %s", request_line, e->filename);
+    logf_("cache: stored \"%s\" -> %s", request_line, entry->filename);
 }
 
 void cache_shutdown(void)
 {
-    for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
-        if (entries[i].used)
-            entry_clear(&entries[i]);
+    for (int entry_index = 0; entry_index < MAX_CACHE_ENTRIES; entry_index++) {
+        if (entries[entry_index].used)
+            entry_clear(&entries[entry_index]);
     }
 }
